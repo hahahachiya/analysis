@@ -55,6 +55,127 @@
 #include <TTree.h>
 
 #include <algorithm>
+// JY code start
+#include <cmath>
+#include <map>
+#include <stdexcept>
+#include <onnxruntime_cxx_api.h>
+
+// Frozen four-model contract and eta0 bending calibration; see models/*manifest.json.
+struct SiliconSeedsAna::EMCorr
+{
+  Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "SiCaloEMCorr"};
+  std::array<std::unique_ptr<Ort::Session>, 4> sessions;
+
+  explicit EMCorr(const std::array<std::string, 4> &paths)
+  {
+    Ort::SessionOptions options;
+    options.SetIntraOpNumThreads(1);
+    options.SetInterOpNumThreads(1);
+    for (std::size_t i = 0; i < paths.size(); ++i)
+    {
+      if (paths[i].empty()) throw std::runtime_error("all four EM correction models are required");
+      sessions[i] = std::make_unique<Ort::Session>(env, paths[i].c_str(), options);
+    }
+  }
+
+  float infer(std::size_t model, std::vector<float> &features)
+  {
+    const std::array<int64_t, 2> shape{static_cast<int64_t>(features.size() / 11), 11};
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    auto input = Ort::Value::CreateTensor<float>(memory, features.data(), features.size(),
+                                                shape.data(), shape.size());
+    const char *inputNames[] = {"features"};
+    const char *outputNames[] = {"residual"};
+    auto output = sessions[model]->Run(Ort::RunOptions{nullptr}, inputNames, &input, 1, outputNames, 1);
+    if (output[0].GetTensorTypeAndShapeInfo().GetElementCount() != 1)
+      throw std::runtime_error("EM correction model must return one residual");
+    return output[0].GetTensorData<float>()[0];
+  }
+
+  std::array<float, 3> position(RawCluster *calo, RawTowerGeomContainer *geom,
+                                float x, float y, float z, float maxPt, int charge)
+  {
+    const std::array<float, 3> unavailable{NAN, NAN, NAN};
+    const float energy = calo->get_energy();
+    const float radius = std::sqrt(x*x + y*y);
+    const float phi = std::atan2(y, x);
+    const float eta = std::asinh(z / radius);
+    if (!geom || charge == 0 || !std::isfinite(energy) || energy <= 0.5F ||
+        !std::isfinite(radius) || radius <= 0.F || !std::isfinite(phi) || !std::isfinite(eta) ||
+        !std::isfinite(maxPt) || maxPt < 0.3F || maxPt > 10.F) return unavailable;
+
+    // Cluster-member energies, not the full tower energy; preserve the original tower list.
+    std::vector<std::array<float, 4>> towers;
+    float sumEnergy = 0.F;
+    const auto range = calo->get_towers();
+    for (auto it = range.first; it != range.second; ++it)
+    {
+      const float e = it->second;
+      if (!std::isfinite(e)) return unavailable;
+      if (e <= 0.F) continue;
+      auto *tower = geom->get_tower_geometry(it->first);
+      if (!tower) return unavailable;
+      const float tx = tower->get_center_x(), ty = tower->get_center_y(), tz = tower->get_center_z();
+      if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) return unavailable;
+      const float tr = std::sqrt(tx*tx + ty*ty);
+      towers.push_back({std::atan2(ty, tx), tr, std::asinh(tz / std::max(tr, 1.e-8F)), e});
+      sumEnergy += e;
+    }
+    if (towers.empty() || !std::isfinite(sumEnergy) || sumEnergy <= 0.F) return unavailable;
+    std::vector<float> features;
+    features.reserve(towers.size() * 11);
+    for (const auto &tower : towers)
+    {
+      const float deltaPhi = tower[0] - phi;
+      features.insert(features.end(), {std::atan2(std::sin(deltaPhi), std::cos(deltaPhi)),
+        tower[1] - radius, tower[2] - eta, tower[3] / sumEnergy, energy,
+        static_cast<float>(towers.size()), radius, eta, std::sin(phi), std::cos(phi), maxPt});
+    }
+    if (!std::all_of(features.begin(), features.end(), [](float v){ return std::isfinite(v); }))
+      return unavailable;
+    const std::size_t model = charge < 0 ? 0 : 2;
+    const float phiSum = phi + infer(model, features);
+    const float correctedR = radius + infer(model + 1, features);
+    const float correctedPhi = std::atan2(std::sin(phiSum), std::cos(phiSum));
+    const float correctedZ = correctedR * std::sinh(eta); // preserve raw cluster eta
+    if (!std::isfinite(correctedR) || correctedR <= 0.F ||
+        !std::isfinite(correctedPhi) || !std::isfinite(correctedZ)) return unavailable;
+    return {correctedR, correctedPhi, correctedZ};
+  }
+
+  static float pt(const std::vector<int> &layers, const std::vector<float> &xs,
+                  const std::vector<float> &ys, const std::vector<float> &zs,
+                  std::size_t first, const std::array<float, 3> &pos, int charge)
+  {
+    std::vector<std::size_t> indices;
+    for (std::size_t i = first; i < layers.size(); ++i) indices.push_back(i);
+    if (indices.size() < 3) return NAN;
+    std::stable_sort(indices.begin(), indices.end(), [&layers](std::size_t a, std::size_t b)
+                     { return layers[a] < layers[b]; });
+    const auto inner = indices[indices.size()-2], outer = indices.back();
+    if (layers[inner] == layers[outer] ||
+        !std::isfinite(xs[inner]) || !std::isfinite(ys[inner]) || !std::isfinite(zs[inner]) ||
+        !std::isfinite(xs[outer]) || !std::isfinite(ys[outer]) || !std::isfinite(zs[outer])) return NAN;
+    const double dx = static_cast<double>(xs[outer]) - xs[inner];
+    const double dy = static_cast<double>(ys[outer]) - ys[inner];
+    const double cx = pos[0] * std::cos(static_cast<double>(pos[1])) - xs[outer];
+    const double cy = pos[0] * std::sin(static_cast<double>(pos[1])) - ys[outer];
+    if (std::hypot(dx, dy) == 0. || std::hypot(cx, cy) == 0.) return NAN;
+    const double delta = std::atan2(cy, cx) - std::atan2(dy, dx);
+    const double theta = std::abs(std::atan2(std::sin(delta), std::cos(delta)));
+    // Frozen even-only fits, no tuning on the validation sample and no pT clipping.
+    const double A = charge < 0 ? 0.20293445561982437 : 0.19979236998845776;
+    const double C = charge < 0 ? 0.0033068608814955393 : 0.0007625444115712601;
+    const double gamma = charge < 0 ? 1.074952321245175 : 1.015652126418639;
+    if (!std::isfinite(theta) || theta <= C) return NAN;
+    const float correctedPt = std::pow(A / (theta - C), 1. / gamma);
+    return std::isfinite(correctedPt) && correctedPt > 0.F ? correctedPt : NAN;
+  }
+};
+
+SiliconSeedsAna::~SiliconSeedsAna() = default;
+// JY code end
 
 // Add member variables for TTree and track data
 
@@ -104,6 +225,11 @@ void SiliconSeedsAna::clearTrackVectors() {
   sicalo_emc_energy.clear();
   sicalo_emc_chi2.clear();
   sicalo_emc_prob.clear();
+  // JY code start
+  sicalo_emc_r_corr.clear(); sicalo_emc_phi_corr.clear(); sicalo_emc_z_corr.clear();
+  sicalo_pt_corr.clear(); sicalo_phi_corr.clear(); sicalo_eta_corr.clear();
+  sicalo_corr_status.clear();
+  // JY code end
 }
 
 void SiliconSeedsAna::clearCaloVectors() {
@@ -247,6 +373,15 @@ void SiliconSeedsAna::initTrackTreeBranches() {
   trackTree->Branch("sicalo_emc_energy", &sicalo_emc_energy);
   trackTree->Branch("sicalo_emc_chi2",   &sicalo_emc_chi2);
   trackTree->Branch("sicalo_emc_prob",   &sicalo_emc_prob);
+  // JY code start
+  trackTree->Branch("sicalo_emc_r_corr", &sicalo_emc_r_corr);
+  trackTree->Branch("sicalo_emc_phi_corr", &sicalo_emc_phi_corr);
+  trackTree->Branch("sicalo_emc_z_corr", &sicalo_emc_z_corr);
+  trackTree->Branch("sicalo_pt_corr", &sicalo_pt_corr);
+  trackTree->Branch("sicalo_phi_corr", &sicalo_phi_corr);
+  trackTree->Branch("sicalo_eta_corr", &sicalo_eta_corr);
+  trackTree->Branch("sicalo_corr_status", &sicalo_corr_status);
+  // JY code end
   trackTree->SetBasketSize("*", 50000);
 }
 
@@ -290,6 +425,19 @@ int SiliconSeedsAna::InitRun(PHCompositeNode *topNode )
   }
   
 
+  // JY code start
+
+  if (std::any_of(m_emcorrModelPaths.begin(), m_emcorrModelPaths.end(),
+                  [](const std::string &path){ return !path.empty(); }))
+  {
+    try { m_emcorr = std::make_unique<EMCorr>(m_emcorrModelPaths); }
+    catch (const std::exception &error)
+    {
+      std::cerr << "SiliconSeedsAna EM correction initialization failed: " << error.what() << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+  }
+  // JY code end
 
   m_outfile = new TFile(m_outputfilename.c_str(), "RECREATE");
   
@@ -451,7 +599,14 @@ int SiliconSeedsAna::process_event(PHCompositeNode* topNode)
 
   processVertexMap(topNode);
   processCaloClusters(topNode);
-  processTrackMap(topNode);
+  // JY code start
+  try { processTrackMap(topNode); }
+  catch (const std::exception &error)
+  {
+    std::cerr << "SiliconSeedsAna EM correction inference failed: " << error.what() << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  // JY code end
   processSiCluster(topNode);
 
   processHCalinfo(topNode);
@@ -755,12 +910,26 @@ void SiliconSeedsAna::processTrackMap(PHCompositeNode* topNode)
   // making reverse pointer from siliconCaloTrack to SvtxTrack
   // this should be replaced by iterator-method in SiliconCaloTrackMap
   std::map<int, int> sicaloTrackMap;
+  // JY code start
+  std::map<int, float> emcorrMaxPt;
+  std::map<std::pair<int, int>, std::array<float, 3>> emcorrPositions;
+  auto *emcorrGeometry = m_emcorr ? findNode::getClass<RawTowerGeomContainer>(topNode, "TOWERGEOM_CEMC") : nullptr;
+  // JY code end
   if(sicalotrackmap){
     for (auto &itr_sicalo : *sicalotrackmap)
     {
       int idx = itr_sicalo.first;
       SiliconCaloTrack* sicalotrack = itr_sicalo.second;
       sicaloTrackMap.insert(std::make_pair(sicalotrack->get_id(), idx));
+      // JY code start
+      // Training feature: max valid OLD SiCalo pT over the entire existing match map.
+      const float oldPt = sicalotrack->get_pt();
+      if (m_emcorr && std::isfinite(oldPt) && oldPt >= 0.3F && oldPt <= 10.F)
+      {
+        auto &maxPt = emcorrMaxPt[sicalotrack->get_calo_id()];
+        maxPt = std::max(maxPt, oldPt);
+      }
+      // JY code end
     }
   }
 
@@ -817,6 +986,9 @@ void SiliconSeedsAna::processTrackMap(PHCompositeNode* topNode)
     if(t_crossing==0) evt_nsiseed0++;
 
     int t_nmaps = 0, t_nintt = 0, t_inner = 0, t_outer = 0;
+    // JY code start
+    const std::size_t emcorrFirstSi = SiClus_layer.size();
+    // JY code end
 
     if (!si_seed)
     {
@@ -941,6 +1113,11 @@ void SiliconSeedsAna::processTrackMap(PHCompositeNode* topNode)
 
     /////////////////////////
     // --- matched cluster
+    // JY code start
+    std::array<float, 3> correctedPosition{NAN, NAN, NAN};
+    float correctedPt = NAN;
+    int correctionStatus = 0;
+    // JY code end
     float sic_pt=NAN, sic_phi=NAN, sic_eta=NAN, sic_dphi=NAN, sic_dz=NAN;
     float sic_calo_x=NAN, sic_calo_y=NAN, sic_calo_z=NAN;
     float sic_calo_r=NAN, sic_calo_phi=NAN, sic_calo_e=NAN, sic_calo_chi2=NAN, sic_calo_prob=NAN;
@@ -966,6 +1143,24 @@ void SiliconSeedsAna::processTrackMap(PHCompositeNode* topNode)
             sic_calo_e    = calo->get_energy();
             sic_calo_chi2 = calo->get_chi2();
             sic_calo_prob = calo->get_prob();
+            // JY code start
+            const auto maxPt = emcorrMaxPt.find(calo_id);
+            if (m_emcorr && t_charge != 0 && maxPt != emcorrMaxPt.end())
+            {
+              const auto key = std::make_pair(calo_id, t_charge < 0 ? -1 : 1);
+              auto cached = emcorrPositions.find(key);
+              if (cached == emcorrPositions.end())
+                cached = emcorrPositions.emplace(key, m_emcorr->position(calo, emcorrGeometry,
+                  sic_calo_x, sic_calo_y, sic_calo_z, maxPt->second, t_charge)).first;
+              correctedPosition = cached->second;
+              if (std::isfinite(correctedPosition[0]))
+              {
+                correctedPt = EMCorr::pt(SiClus_layer, SiClus_x, SiClus_y, SiClus_z,
+                                        emcorrFirstSi, correctedPosition, t_charge);
+                correctionStatus = std::isfinite(correctedPt) ? 1 : 2;
+              }
+            }
+            // JY code end
             //--std::cout<<"calo_chi2 : "<<sic_calo_chi2<<" "<<sic_calo_prob<<std::endl;
           } 
         }
@@ -985,6 +1180,16 @@ void SiliconSeedsAna::processTrackMap(PHCompositeNode* topNode)
     sicalo_emc_energy.push_back(sic_calo_e);
     sicalo_emc_chi2.push_back(sic_calo_chi2);
     sicalo_emc_prob.push_back(sic_calo_prob);
+    // JY code start
+    sicalo_emc_r_corr.push_back(correctedPosition[0]);
+    sicalo_emc_phi_corr.push_back(correctedPosition[1]);
+    sicalo_emc_z_corr.push_back(correctedPosition[2]);
+    sicalo_pt_corr.push_back(correctedPt);
+    // New pT from corrected EMCal position; retain the matched silicon-track direction.
+    sicalo_phi_corr.push_back(correctionStatus == 1 ? sic_phi : NAN);
+    sicalo_eta_corr.push_back(correctionStatus == 1 ? sic_eta : NAN);
+    sicalo_corr_status.push_back(correctionStatus);
+    // JY code end
 
 
   /////////////////////////

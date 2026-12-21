@@ -33,6 +33,12 @@ pcmdir = $(libdir)
 # more elegant way to create pcm files (without listing them)
 nobase_dist_pcm_DATA = $(ROOTDICTS:.cc=_rdict.pcm)
 
+# calibration/model data
+dist_pkgdata_DATA = \
+  models/electron_dphi.onnx \
+  models/electron_dR.onnx \
+  models/positron_dphi.onnx \
+  models/positron_dR.onnx
 
 libsiliconseedsana_la_SOURCES = \
   $(ROOTDICTS) \
@@ -61,6 +67,10 @@ libsiliconseedsana_la_LIBADD = \
   -ltrack_reco \
   -lkfparticle_sphenix \
   -lqautils
+# JY code start
+
+libsiliconseedsana_la_LIBADD += -lonnxruntime
+# JY code end
 
 BUILT_SOURCES = testexternals.cc
 
