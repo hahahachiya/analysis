@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 #include <limits.h> // PATH_MAX
 #include <unistd.h>
+#include <cmath>
 
 #include "Calo_Calib.C"
 
@@ -84,8 +85,19 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
     // JY code start
     , const string emcorr_model_dir = ""
     // JY code end
+    // Independent thresholds for matching and the caloTree cluster collection.
+    // Existing defaults are retained; e.g. pass 0.15, 0.15 for a bounded study.
+    , const double emcal_match_min_energy = 0.20
+    , const double emcal_store_min_energy = 0.18
     )
 {
+
+  if (!std::isfinite(emcal_match_min_energy) || emcal_match_min_energy < 0 ||
+      !std::isfinite(emcal_store_min_energy) || emcal_store_min_energy < 0)
+  {
+    std::cerr << "EMCal cluster energy thresholds must be finite and non-negative" << std::endl;
+    return 1;
+  }
 
   std::cout << "inlst_dst_trk  : " << inlst_dst_strk << endl;
   std::cout << "inlst_dst_calo : " << inlst_dst_calo << endl;
@@ -93,6 +105,8 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   // std::cout << "out  ROOT: " << out_root    <<std::endl;
   std::cout << "Nevent   : " << nEvents << std::endl;
   std::cout << "#start   : " << startnumber << std::endl;
+  std::cout << "EMCal matching min energy [GeV]: " << emcal_match_min_energy << std::endl;
+  std::cout << "EMCal caloTree min energy [GeV]: " << emcal_store_min_energy << std::endl;
 
   bool doEMCalRadiusCorr=true;
   bool doSiCalopTUpdate=false;
@@ -241,7 +255,7 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   //sicalomatch->Verbosity(1);
   sicalomatch->setClusterContainerName("TRKR_CLUSTER_SEED");
   sicalomatch->setEMCalClusterContainerName("CLUSTERINFO_CEMC");
-  sicalomatch->setEmcalLowEcut(0.2);
+  sicalomatch->setEmcalLowEcut(emcal_match_min_energy);
   //--sicalomatch->setTrackLowpTcut(0.2);
   if (doEMCalRadiusCorr ) {
     sicalomatch->setEmcalRadius(new_cemc_rad);
@@ -335,6 +349,7 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   siana->setVtxSkip(true);
   siana->setClusterContainerName("TRKR_CLUSTER_SEED");
   siana->setEMCalClusterContainerName("CLUSTERINFO_CEMC");
+  siana->setEmcalLowEcut(emcal_store_min_energy);
   siana->setTopoCluster(useTopologicalCluster);
   // siana->setEMcalRadius(emcal_radius); // set new emcal radius for silicon track production to emcal
   siana->setOutputFileName(out_root.c_str());
