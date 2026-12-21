@@ -46,6 +46,9 @@
 
 
 #include <TLorentzVector.h>
+// JY code start
+#include <array>
+// JY code end
 #include <string>
 #include <vector>
 #include <memory>
@@ -65,7 +68,9 @@ public:
   SiliconSeedsAna(const std::string &name = "SiliconSeedsAna");
 
   //~SiliconSeedsAna();
-  ~SiliconSeedsAna() override = default;
+  // JY code start
+  ~SiliconSeedsAna() override;
+  // JY code end
   //
  
   SiliconSeedsAna(const SiliconSeedsAna&) = delete;
@@ -87,6 +92,13 @@ public:
   void setClusterContainerName(const std::string &name) { m_clusterContainerName = name; }
   void setEMCalClusterContainerName(const std::string &name) { m_emcalClusName = name; }
   void setKFParticleContainerName(const std::string &name) { m_kfparticleName = name; }
+  // JY code start
+
+  // Order: electron phi/R, positron phi/R. Empty paths disable the addition.
+  void setEMCorrModelPaths(const std::string &electronPhi, const std::string &electronR,
+                          const std::string &positronPhi, const std::string &positronR)
+  { m_emcorrModelPaths = {electronPhi, electronR, positronPhi, positronR}; }
+  // JY code end
 
   void setEMcalRadius(float radius)    { _caloRadiusEMCal    = radius; }
   void setEMcalOutRadius(float radius) { _caloOutRadiusEMCal = radius; }
@@ -169,6 +181,12 @@ protected:
   SvtxTrackState* projectToEMCal(PHCompositeNode* topNode, SvtxTrack* trk);
 
   void getCaloPosition(RawCluster *calo, float &x, float &y, float &z);
+  // JY code start
+
+  struct EMCorr;
+  std::unique_ptr<EMCorr> m_emcorr;
+  std::array<std::string, 4> m_emcorrModelPaths{};
+  // JY code end
 
   std::string m_clusterContainerName = "TRKR_CLUSTER";
   std::string m_actsgeometryName     = "ActsGeometry";
@@ -255,6 +273,13 @@ protected:
   std::vector<float> sicalo_emc_energy;
   std::vector<float> sicalo_emc_chi2;
   std::vector<float> sicalo_emc_prob;
+  // JY code start
+
+  // Additive, aligned with track_id; original track/match objects are untouched.
+  std::vector<float> sicalo_emc_r_corr, sicalo_emc_phi_corr, sicalo_emc_z_corr;
+  std::vector<float> sicalo_pt_corr, sicalo_phi_corr, sicalo_eta_corr;
+  std::vector<int> sicalo_corr_status; // 0 unavailable, 1 position+pT, 2 position only
+  // JY code end
 
   TTree *SiClusTree    = nullptr;
   TTree *SiClusAllTree = nullptr;

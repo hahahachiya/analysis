@@ -81,6 +81,9 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
     , const string out_KFProot = "KFP_0.root"
     , const int startnumber = 0
     , bool withtopo=false
+    // JY code start
+    , const string emcorr_model_dir = ""
+    // JY code end
     )
 {
 
@@ -143,7 +146,7 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   //--input
   Fun4AllInputManager *in_calo = new Fun4AllDstInputManager("DSTCalo");
   in_calo->AddListFile(inlst_dst_calo.c_str());
-  // in->Verbosity(2);
+  in_calo->Verbosity(1);
   se->registerInputManager(in_calo);
 
   //--Fun4AllInputManager *in_clus = new Fun4AllDstInputManager("DSTTrkrClus");
@@ -153,7 +156,7 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
 
   Fun4AllInputManager *in_strk = new Fun4AllDstInputManager("DSTTrkrTrack");
   in_strk->AddListFile(inlst_dst_strk.c_str());
-  // in->Verbosity(2);
+  in_strk->Verbosity(1);
   se->registerInputManager(in_strk);
 
 ///////////////////////////////
@@ -335,6 +338,16 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   siana->setTopoCluster(useTopologicalCluster);
   // siana->setEMcalRadius(emcal_radius); // set new emcal radius for silicon track production to emcal
   siana->setOutputFileName(out_root.c_str());
+  siana->setWriteEnableTopoTower(true);
+
+  // JY code start
+  // Optional additive NanoDST correction, after the unchanged charge/match/KFP chain.
+  if (!emcorr_model_dir.empty())
+    siana->setEMCorrModelPaths(emcorr_model_dir + "/electron_dphi.onnx",
+                              emcorr_model_dir + "/electron_dR.onnx",
+                              emcorr_model_dir + "/positron_dphi.onnx",
+                              emcorr_model_dir + "/positron_dR.onnx");
+  // JY code end
 
   siana->setStartEventNumber(startnumber);
 
@@ -350,7 +363,9 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
 
   se->registerSubsystem(siana);
 
-  se->run(nEvents);
+  // JY code start
+  const int run_status = se->run(nEvents);
+  // JY code end
 
   //-----
   // Exit
@@ -361,7 +376,9 @@ int Fun4All_DataDST_SiliconSeedAnaKFP_run3pp(
   std::cout << "All done" << std::endl;
   delete se;
 
-  gSystem->Exit(0);
-  return 0;
+  // JY code start
+  gSystem->Exit(run_status == 0 ? 0 : 1);
+  return run_status;
+  // JY code end
 }
 #endif
